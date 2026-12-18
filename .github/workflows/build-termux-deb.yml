@@ -1,0 +1,86 @@
+# Builds the Hermes Agent Termux aarch64 .deb from an upstream release tag.
+# Reuses upstream's own composite actions (setup-pm, build-termux-deb) from the
+# checked-out tag. Skips everything that needs Nous secrets: R2 input archive,
+# GHCR builder-image push, APT signing and publishing. Pinned inputs fall back
+# to the public hermes-assets mirror through pm's downloader.
+name: Build Termux .deb
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag (e.g. v1.0.6)
+        required: true
+        default: v1.0.6
+
+permissions:
+  contents: read
+
+concurrency:
+  group: termux-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build hermes-agent ${{ inputs.tag }} (aarch64)
+    # termux_build.sh refuses non-aarch64 hosts; standard arm64 runner, free for public repos.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate the tag shape
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must look like v1.2.3"; exit 1; }
+
+      - name: Check out upstream at the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          filter: blob:none
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Resolve the release commit
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "HERMES_RELEASE_COMMIT=$sha" >> "$GITHUB_ENV"
+          echo "Building $HERMES_PAYLOAD_TAG at $sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up the locked build toolchain
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: python
+          # scripts/termux/build.py builds the TUI on this host with pnpm.
+          packages: pnpm
+          archive-inputs: 'false'
+          cache-python: 'false'
+
+      - name: Build the Termux payload, wheelhouse, and .deb
+        uses: ./.github/actions/build-termux-deb
+        with:
+          build-mode: release
+          # Own repo, trusted input: caching payload builds speeds up reruns.
+          save-caches: 'true'
+          push-builder-image: 'false'
+
+      - name: Checksum the .deb
+        run: |
+          cd termux-build/deb
+          ls -l
+          sha256sum *.deb | tee SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the .deb
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: hermes-agent-${{ inputs.tag }}-termux-aarch64
+          path: |
+            termux-build/deb/*.deb
+            termux-build/deb/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
